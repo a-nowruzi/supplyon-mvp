@@ -11,14 +11,37 @@ public class AppDb(DbContextOptions<AppDb> options) : DbContext(options)
     public DbSet<PurchaseRequirement> Requirements => Set<PurchaseRequirement>();
     public DbSet<Rfq> Rfqs => Set<Rfq>();
     public DbSet<Offer> Offers => Set<Offer>();
+    public DbSet<PurchaseHistory> PurchaseHistory => Set<PurchaseHistory>();
     public DbSet<Evidence> Evidence => Set<Evidence>();
     public DbSet<Feedback> Feedback => Set<Feedback>();
     public DbSet<LookupOption> LookupOptions => Set<LookupOption>();
+    public DbSet<Organization> Organizations => Set<Organization>();
+    public DbSet<UserOrganizationMembership> UserOrganizationMemberships => Set<UserOrganizationMembership>();
+    public DbSet<SupplierProduct> SupplierProducts => Set<SupplierProduct>();
+    public DbSet<SupplierCapability> SupplierCapabilities => Set<SupplierCapability>();
+    public DbSet<EvidenceClaim> EvidenceClaims => Set<EvidenceClaim>();
+    public DbSet<EvidenceDocument> EvidenceDocuments => Set<EvidenceDocument>();
+    public DbSet<VerificationReview> VerificationReviews => Set<VerificationReview>();
+    public DbSet<AuditEvent> AuditEvents => Set<AuditEvent>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
         b.HasCharSet("utf8mb4").UseCollation("utf8mb4_unicode_ci");
         b.Entity<AppUser>().HasIndex(x => x.Username).IsUnique();
+        b.Entity<Supplier>().Property(x => x.Phone).HasMaxLength(40);
+        b.Entity<PurchaseHistory>().HasIndex(x => new { x.ProductId, x.PurchasedAt });
+        b.Entity<PurchaseHistory>().Property(x => x.UnitPrice).HasPrecision(18, 2);
+        b.Entity<PurchaseHistory>().Property(x => x.Quantity).HasPrecision(18, 2);
+        b.Entity<PurchaseHistory>().Property(x => x.Unit).HasMaxLength(60).IsRequired();
+        b.Entity<PurchaseHistory>().Property(x => x.Currency).HasMaxLength(12).IsRequired();
+        b.Entity<PurchaseHistory>().Property(x => x.ConfirmationReference).HasMaxLength(180);
+        b.Entity<PurchaseRequirement>().Property(x => x.Brand).HasMaxLength(180);
+        b.Entity<PurchaseHistory>().Property(x => x.ConfirmedBy).HasMaxLength(180).IsRequired();
+        b.Entity<PurchaseHistory>().HasOne<Product>().WithMany().HasForeignKey(x => x.ProductId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<PurchaseHistory>().HasOne<Supplier>().WithMany().HasForeignKey(x => x.SupplierId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<Offer>().HasIndex(x => x.ProductId);
+        b.Entity<Offer>().Property(x => x.ProductDescription).HasMaxLength(1000);
+        b.Entity<Offer>().Property(x => x.Unit).HasMaxLength(60).IsRequired();
         b.Entity<LookupOption>().HasIndex(x => new { x.Group, x.Value }).IsUnique();
         b.Entity<LookupOption>().Property(x => x.Group).HasMaxLength(60).IsRequired();
         b.Entity<LookupOption>().Property(x => x.Value).HasMaxLength(120).IsRequired();
@@ -35,5 +58,60 @@ public class AppDb(DbContextOptions<AppDb> options) : DbContext(options)
         b.Entity<Offer>().Property(x => x.UnitPrice).HasPrecision(18, 2);
         b.Entity<Offer>().Property(x => x.Quantity).HasPrecision(18, 2);
         b.Entity<Company>().Property(x => x.Name).HasMaxLength(180).IsRequired();
+
+        // v0.5: explicit, indexed relationships. No destructive changes to v0.4 tables.
+        b.Entity<Organization>().HasIndex(x => x.Code).IsUnique();
+        b.Entity<Organization>().Property(x => x.Code).HasMaxLength(60).IsRequired();
+        b.Entity<Organization>().Property(x => x.Name).HasMaxLength(180).IsRequired();
+        b.Entity<Organization>().Property(x => x.OrganizationType).HasMaxLength(40).IsRequired();
+        b.Entity<UserOrganizationMembership>().HasIndex(x => new { x.UserId, x.OrganizationId }).IsUnique();
+        b.Entity<UserOrganizationMembership>().Property(x => x.RoleCode).HasMaxLength(60).IsRequired();
+        b.Entity<UserOrganizationMembership>().HasOne<AppUser>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<UserOrganizationMembership>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<SupplierProduct>().HasIndex(x => new { x.SupplierId, x.ProductId }).IsUnique();
+        b.Entity<SupplierProduct>().Property(x => x.RelationshipType).HasMaxLength(40).IsRequired();
+        b.Entity<SupplierProduct>().Property(x => x.Notes).HasMaxLength(1000).IsRequired();
+        b.Entity<SupplierProduct>().HasOne<Supplier>().WithMany().HasForeignKey(x => x.SupplierId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<SupplierProduct>().HasOne<Product>().WithMany().HasForeignKey(x => x.ProductId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<SupplierCapability>().Property(x => x.CapabilityType).HasMaxLength(60).IsRequired();
+        b.Entity<SupplierCapability>().Property(x => x.Name).HasMaxLength(180).IsRequired();
+        b.Entity<SupplierCapability>().Property(x => x.Value).HasMaxLength(500);
+        b.Entity<SupplierCapability>().Property(x => x.Unit).HasMaxLength(60);
+        b.Entity<SupplierCapability>().Property(x => x.Notes).HasMaxLength(1000);
+        b.Entity<SupplierCapability>().HasOne<Supplier>().WithMany().HasForeignKey(x => x.SupplierId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<EvidenceClaim>().HasIndex(x => new { x.SupplierId, x.Status });
+        b.Entity<EvidenceClaim>().HasIndex(x => x.LegacyEvidenceId);
+        b.Entity<EvidenceClaim>().Property(x => x.ClaimType).HasMaxLength(60).IsRequired();
+        b.Entity<EvidenceClaim>().Property(x => x.Subject).HasMaxLength(240).IsRequired();
+        b.Entity<EvidenceClaim>().Property(x => x.SourceType).HasMaxLength(60).IsRequired();
+        b.Entity<EvidenceClaim>().Property(x => x.Unit).HasMaxLength(60);
+        b.Entity<EvidenceClaim>().Property(x => x.SourceName).HasMaxLength(180);
+        b.Entity<EvidenceClaim>().Property(x => x.SourceReference).HasMaxLength(500);
+        b.Entity<EvidenceClaim>().Property(x => x.CreatedBy).HasMaxLength(180).IsRequired();
+        b.Entity<EvidenceClaim>().Property(x => x.Status).HasMaxLength(60).IsRequired();
+        b.Entity<EvidenceClaim>().HasOne<Supplier>().WithMany().HasForeignKey(x => x.SupplierId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<EvidenceClaim>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<EvidenceDocument>().Property(x => x.OriginalFileName).HasMaxLength(255).IsRequired();
+        b.Entity<EvidenceDocument>().Property(x => x.StorageKey).HasMaxLength(500).IsRequired();
+        b.Entity<EvidenceDocument>().Property(x => x.Sha256).HasMaxLength(64).IsRequired();
+        b.Entity<EvidenceDocument>().Property(x => x.MediaType).HasMaxLength(180).IsRequired();
+        b.Entity<EvidenceDocument>().Property(x => x.Issuer).HasMaxLength(180);
+        b.Entity<EvidenceDocument>().Property(x => x.Status).HasMaxLength(40).IsRequired();
+        b.Entity<EvidenceDocument>().Property(x => x.UploadedBy).HasMaxLength(180).IsRequired();
+        b.Entity<EvidenceDocument>().HasIndex(x => x.Sha256);
+        b.Entity<EvidenceDocument>().HasOne<EvidenceClaim>().WithMany().HasForeignKey(x => x.ClaimId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<VerificationReview>().Property(x => x.Decision).HasMaxLength(60).IsRequired();
+        b.Entity<VerificationReview>().Property(x => x.VerificationScope).HasMaxLength(500).IsRequired();
+        b.Entity<VerificationReview>().Property(x => x.Reviewer).HasMaxLength(180).IsRequired();
+        b.Entity<VerificationReview>().Property(x => x.Notes).HasMaxLength(2000).IsRequired();
+        b.Entity<VerificationReview>().HasIndex(x => new { x.ClaimId, x.ReviewedAt });
+        b.Entity<VerificationReview>().HasOne<EvidenceClaim>().WithMany().HasForeignKey(x => x.ClaimId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<AuditEvent>().Property(x => x.EntityType).HasMaxLength(80).IsRequired();
+        b.Entity<AuditEvent>().Property(x => x.EntityId).HasMaxLength(80).IsRequired();
+        b.Entity<AuditEvent>().Property(x => x.Action).HasMaxLength(80).IsRequired();
+        b.Entity<AuditEvent>().Property(x => x.Actor).HasMaxLength(180).IsRequired();
+        b.Entity<AuditEvent>().Property(x => x.OrganizationCode).HasMaxLength(80);
+        b.Entity<AuditEvent>().HasIndex(x => new { x.EntityType, x.EntityId, x.OccurredAt });
+        b.Entity<AuditEvent>().HasIndex(x => x.OccurredAt);
     }
 }

@@ -177,7 +177,8 @@ public static class DemoSeeder
             P("AUT-N-006","کولیس دیجیتال ۱۵۰ میلی‌متر","ابزار اندازه‌گیری","عدد","دقت، گواهی کالیبراسیون، محدوده اندازه‌گیری و برند."),
             P("AUT-N-007","روغن هیدرولیک تجهیزات","روانکار و نگهداری","لیتر","گرید ویسکوزیته، استاندارد سازنده تجهیز و برگه فنی."),
             P("AUT-N-008","کفش ایمنی کارگاهی","ایمنی و حفاظت فردی","جفت","کلاس حفاظتی، سایزبندی، زیره و استاندارد."),
-            P("AUT-N-009","جک سوسماری تعمیرگاهی","تجهیزات تعمیرگاه","دستگاه","ظرفیت مجاز، ارتفاع، استاندارد ایمنی و گارانتی.")
+            P("AUT-N-009","جک سوسماری تعمیرگاهی","تجهیزات تعمیرگاه","دستگاه","ظرفیت مجاز، ارتفاع، استاندارد ایمنی و گارانتی."),
+            P("AUT-N-010","آچار ترک‌متر دیجیتال","ابزار اندازه‌گیری","دستگاه","محدوده گشتاور، دقت، درایو، گواهی کالیبراسیون و برند مورد تأیید.")
         };
         foreach (var x in rows)
             if (!await db.Products.AnyAsync(y => y.Code == x.Code)) db.Products.Add(x);
@@ -207,7 +208,8 @@ public static class DemoSeeder
     {
         Title=title, Category=category, Description="[سناریوی آموزشی ساختگی] "+description, Quantity=quantity, Unit=unit,
         DeliveryLocation=location, RequiredWithinDays=days, PaymentTerms=payment, Priority=priority, Status="جدید",
-        CreatedBy=by, CreatedAt=DateTime.UtcNow.AddDays(-2)
+        CreatedBy=by, CreatedAt=DateTime.UtcNow.AddDays(-2), RequestedDate=DateTime.UtcNow.AddDays(-2),
+        RequiredDeliveryDate=DateTime.UtcNow.AddDays(days)
     };
 
     private static async Task SeedRfqs(AppDb db)
@@ -245,7 +247,21 @@ public static class DemoSeeder
             O("RFQ-FOR-N-002","Rhein Industrial Tools (نمونه)","خارجی؛ مبلغ فرضی معادل ریالی",12900000,12,40,"اعتبار اسنادی", "نیازمند تأیید", "محدوده گشتاور و گواهی کالیبراسیون باید بررسی شود.")
         };
         foreach (var x in rows)
-            if (!await db.Offers.AnyAsync(y => y.RfqCode == x.RfqCode && y.SupplierName == x.SupplierName)) db.Offers.Add(x);
+        {
+            var productCode = x.RfqCode switch
+            {
+                "RFQ-DOM-P-001" => "AUT-P-001", "RFQ-DOM-P-002" => "AUT-P-002",
+                "RFQ-DOM-N-001" => "AUT-N-001", "RFQ-DOM-N-002" => "AUT-N-004",
+                "RFQ-FOR-P-001" => "AUT-P-006", "RFQ-FOR-P-002" => "AUT-P-008",
+                "RFQ-FOR-N-001" => "AUT-N-006", "RFQ-FOR-N-002" => "AUT-N-010", _ => ""
+            };
+            var product = await db.Products.SingleOrDefaultAsync(p => p.Code == productCode);
+            if (product is null) continue;
+            x.ProductId = product.Id; x.ProductDescription = product.TechnicalDescription; x.Unit = product.Unit;
+            var existing = await db.Offers.SingleOrDefaultAsync(y => y.RfqCode == x.RfqCode && y.SupplierName == x.SupplierName);
+            if (existing is null) db.Offers.Add(x);
+            else if (existing.ProductId == 0) { existing.ProductId = product.Id; existing.ProductDescription = product.TechnicalDescription; existing.Unit = product.Unit; }
+        }
     }
 
     private static Offer O(string rfq,string supplier,string priceContext,decimal price,decimal qty,int days,string payment,string fit,string notes) => new()

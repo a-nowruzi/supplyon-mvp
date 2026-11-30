@@ -6,6 +6,7 @@ import http.cookiejar
 import json
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 import urllib.error
 import urllib.request
 
@@ -47,7 +48,9 @@ else:
 
 check("Persian RTL web application loads", lambda: request("/"))
 check("liveness", lambda: request("/health/live"))
-check("MariaDB readiness and seeded lookup integrity", lambda: request("/health/ready"))
+_, readiness = request("/health/ready")
+assert readiness.get("schemaVersion") == "0.5.2", readiness
+check("MariaDB readiness, schema version and seeded lookup integrity", lambda: None)
 check("login with seeded expert", lambda: request("/api/auth/login", "POST", {"username":"expert1","password":"O2ban@2026"}))
 _, lookups = request("/api/lookups")
 assert len(lookups.get("product-category", [])) >= 10
@@ -63,7 +66,7 @@ for username, role_part in (("expert1", "داخلی | قطعات تولیدی"),
 check("all four procurement personas can authenticate", lambda: None)
 request("/api/auth/login", "POST", {"username":"expert1","password":"O2ban@2026"})
 
-for route in ("dashboard", "companies", "suppliers", "products", "requirements", "rfqs", "offers", "evidence", "feedback", "reports"):
+for route in ("dashboard", "companies", "suppliers", "products", "requirements", "rfqs", "offers", "evidence", "feedback", "reports", "evidence-claims"):
     check(f"GET {route}", lambda route=route: request("/api/" + route))
 
 _, initial_suppliers = request("/api/suppliers")
@@ -96,7 +99,7 @@ check("supplier validation rejects malformed national ID", lambda: request("/api
 suffix = str(int(time.time()))
 supplier = {"name":"تأمین‌کننده آزمون " + suffix, "nationalId":"", "city":"تهران",
     "capabilities":"تأمین قطعات و ملزومات آزمایشی", "products":"قطعه نمونه",
-    "contactName":"کارشناس تست", "paymentTerms":"۳۰ روزه", "leadTimeDays":4,
+    "contactName":"کارشناس تست", "phone":"02112345678", "paymentTerms":"۳۰ روزه", "leadTimeDays":4,
     "evidenceStatus":"اعلام‌شده", "initialScore":50, "notes":"رکورد خودکار تست؛ قابل حذف پس از آزمون."}
 status, created_supplier = request("/api/suppliers", "POST", supplier, expected=(201,))
 assert created_supplier["id"] > 0 and created_supplier["name"] == supplier["name"]
@@ -107,8 +110,10 @@ _, created_product = request("/api/products", "POST", product, expected=(201,))
 check("product insert", lambda: None)
 check("duplicate product code is rejected", lambda: request("/api/products", "POST", product, expected=(409,)))
 
-requirement = {"title":"درخواست آزمون " + suffix,"category":"آزمایشی","description":"شرح نیاز تستی","quantity":3,
-    "unit":"عدد","deliveryLocation":"تهران","requiredWithinDays":10,"paymentTerms":"نقدی","priority":"عادی"}
+request_date = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+requirement = {"title":"درخواست آزمون " + suffix,"category":lookups["product-category"][0],"description":"شرح فنی و برند کالای تستی",
+    "requestedDate":request_date.isoformat(),"requiredDeliveryDate":(request_date+timedelta(days=10)).isoformat(),"brand":"برند آزمون",
+    "quantity":3,"unit":lookups["unit"][0],"deliveryLocation":"تهران","requiredWithinDays":10,"paymentTerms":"نقدی","priority":"عادی"}
 _, created_req = request("/api/requirements", "POST", requirement, expected=(201,))
 check("purchase requirement insert", lambda: None)
 _, match_results = request(f"/api/matches/{created_req['id']}")
@@ -121,9 +126,26 @@ rfq = {"code":"RFQ-TEST-"+suffix,"title":"استعلام تست","requirementTit
 _, created_rfq = request("/api/rfqs", "POST", rfq, expected=(201,))
 check("RFQ insert", lambda: None)
 
-offer = {"rfqCode":rfq["code"],"supplierName":supplier["name"],"unitPrice":12500,"quantity":3,
+offer = {"rfqCode":rfq["code"],"supplierName":supplier["name"],"productId":created_product["id"],
+    "productDescription":"شرح و مشخصات تست","unit":product["unit"],"unitPrice":12500,"quantity":3,
     "deliveryDays":4,"paymentTerms":"۳۰ روزه","technicalFit":"نیازمند تأیید","validUntil":"2030-01-02T20:30:00Z","notes":"پیشنهاد تست"}
-request("/api/offers", "POST", offer, expected=(201,)); check("offer insert", lambda: None)
+request("/api/offers", "POST", offer, expected=(201,)); check("offer insert with catalog item, description and unit", lambda: None)
+_, no_history = request(f"/api/products/{created_product['id']}/last-purchase")
+assert no_history.get("hasHistory") is False, no_history
+check("offer alone does not create a completed-purchase record", lambda: None)
+
+# Two completed purchases from different suppliers prove that lookup is global by product, not supplier.
+prior = (datetime.now(timezone.utc)-timedelta(days=2)).isoformat()
+latest_date = (datetime.now(timezone.utc)-timedelta(days=1)).isoformat()
+request("/api/purchase-history", "POST", {"productId":created_product["id"],"supplierId":created_supplier["id"],"unitPrice":10000,"quantity":3,"purchasedAt":prior,"confirmationReference":"SMOKE-OLD"}, expected=(201,))
+other_supplier_id = initial_suppliers[0]["id"]
+request("/api/purchase-history", "POST", {"productId":created_product["id"],"supplierId":other_supplier_id,"unitPrice":11000,"quantity":3,"purchasedAt":latest_date,"confirmationReference":"SMOKE-LATEST"}, expected=(201,))
+_, latest_purchase = request(f"/api/products/{created_product['id']}/last-purchase")
+assert latest_purchase["hasHistory"] and float(latest_purchase["price"]) == 11000 and latest_purchase["supplierName"] == initial_suppliers[0]["name"], latest_purchase
+_, offers_after_history = request("/api/offers")
+matching_offer = next(x for x in offers_after_history if x["rfqCode"] == rfq["code"])
+assert float(matching_offer["latestPurchasePrice"]) == 11000 and matching_offer["latestPurchaseSupplier"] == initial_suppliers[0]["name"], matching_offer
+check("latest confirmed purchase is selected across suppliers and shown beside offer", lambda: None)
 
 evidence = {"supplierName":supplier["name"],"claim":"توان تأمین کالای آزمون","source":"اظهار شرکت",
     "status":"اعلام‌شده","notes":"شاهد آزمایشی"}
@@ -134,11 +156,52 @@ request("/api/feedback", "POST", feedback, expected=(201,)); check("feedback ins
 
 # Verify persistence by reading the newly inserted records back.
 _, suppliers = request("/api/suppliers")
-assert any(x["name"] == supplier["name"] for x in suppliers)
-check("supplier persistence/readback", lambda: None)
+saved_supplier = next(x for x in suppliers if x["name"] == supplier["name"])
+assert saved_supplier["phone"] == supplier["phone"]
+check("supplier phone persistence/readback", lambda: None)
 _, products = request("/api/products")
 assert any(x["code"] == product["code"] for x in products)
 check("product persistence/readback", lambda: None)
 
 print(f"\n{len(passed)} smoke checks passed. Test records were intentionally created in the database.")
 print("Remove records prefixed with the generated TEST/RFQ-TEST names after reviewing the test run.")
+
+
+# v0.5 evidence intelligence foundation: claim -> review -> document metadata.
+_, suppliers_for_claim = request("/api/suppliers")
+assert suppliers_for_claim, "At least one supplier is required for claim test"
+claim_payload = {
+    "supplierId": suppliers_for_claim[0]["id"],
+    "subject": "آزمون وجود گواهی کیفیت",
+    "value": "گواهی نمونه برای آزمون API",
+    "claimType": "Certification",
+    "sourceType": "SelfDeclared",
+    "sourceName": "اظهار تأمین‌کننده",
+    "sourceReference": "SMOKE-TEST"
+}
+_, claim = request("/api/evidence-claims", "POST", claim_payload, expected=(201,))
+claim_id = claim["id"]
+check("v0.5 evidence claim creation", lambda: None)
+_, claim_detail = request(f"/api/evidence-claims/{claim_id}")
+assert claim_detail["claim"]["status"] == "Submitted"
+check("v0.5 claim detail and history endpoint", lambda: None)
+
+review_payload = {"decision":"NeedsMoreInformation","scope":"آزمون API؛ بدون اعتبارسنجی واقعی","notes":"رکورد آزمایشی smoke test"}
+request(f"/api/evidence-claims/{claim_id}/reviews", "POST", review_payload, expected=(201,))
+_, claim_detail = request(f"/api/evidence-claims/{claim_id}")
+assert len(claim_detail["reviews"]) >= 1
+assert claim_detail["claim"]["status"] == "NeedsMoreInformation"
+check("v0.5 verification review workflow", lambda: None)
+
+doc_payload = {
+    "fileName":"sample-certificate.pdf",
+    "storageKey":"smoke-test/not-a-real-upload/sample-certificate.pdf",
+    "sha256":"a"*64,
+    "fileSizeBytes":1024,
+    "mediaType":"application/pdf",
+    "issuer":"مرجع نمونه"
+}
+request(f"/api/evidence-claims/{claim_id}/documents/metadata", "POST", doc_payload, expected=(201,))
+_, claim_detail = request(f"/api/evidence-claims/{claim_id}")
+assert len(claim_detail["documents"]) >= 1
+check("v0.5 document metadata and SHA-256 validation", lambda: None)
