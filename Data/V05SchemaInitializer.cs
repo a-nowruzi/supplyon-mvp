@@ -20,14 +20,22 @@ public static class V05SchemaInitializer
             "ALTER TABLE `Offers` ADD COLUMN IF NOT EXISTS `ProductDescription` varchar(1000) NOT NULL DEFAULT '';",
             "ALTER TABLE `Offers` ADD COLUMN IF NOT EXISTS `Unit` varchar(60) NOT NULL DEFAULT 'عدد';",
             "CREATE INDEX IF NOT EXISTS `IX_Offers_ProductId` ON `Offers` (`ProductId`);",
-            """UPDATE `Offers` o JOIN `Products` p ON p.`Code` = CASE o.`RfqCode`
+            """
+            
+            UPDATE `Offers` o JOIN `Products` p ON p.`Code` = CASE o.`RfqCode`
+            
                 WHEN 'RFQ-DOM-P-001' THEN 'AUT-P-001' WHEN 'RFQ-DOM-P-002' THEN 'AUT-P-002'
                 WHEN 'RFQ-DOM-N-001' THEN 'AUT-N-001' WHEN 'RFQ-DOM-N-002' THEN 'AUT-N-004'
                 WHEN 'RFQ-FOR-P-001' THEN 'AUT-P-006' WHEN 'RFQ-FOR-P-002' THEN 'AUT-P-008'
                 WHEN 'RFQ-FOR-N-001' THEN 'AUT-N-006' WHEN 'RFQ-FOR-N-002' THEN 'AUT-N-010' ELSE '' END
                SET o.`ProductId`=p.`Id`, o.`ProductDescription`=p.`TechnicalDescription`, o.`Unit`=p.`Unit`
-               WHERE o.`ProductId`=0;""",
-            """CREATE TABLE IF NOT EXISTS `PurchaseHistory` (
+               WHERE o.`ProductId`=0;
+            
+            """,
+            """
+            
+            CREATE TABLE IF NOT EXISTS `PurchaseHistory` (
+            
               `Id` bigint NOT NULL AUTO_INCREMENT,
               `ProductId` int NOT NULL,
               `SupplierId` int NOT NULL,
@@ -44,7 +52,9 @@ public static class V05SchemaInitializer
               KEY `IX_PurchaseHistory_ProductId_PurchasedAt` (`ProductId`,`PurchasedAt`),
               CONSTRAINT `FK_PurchaseHistory_Products_ProductId` FOREIGN KEY (`ProductId`) REFERENCES `Products` (`Id`) ON DELETE RESTRICT,
               CONSTRAINT `FK_PurchaseHistory_Suppliers_SupplierId` FOREIGN KEY (`SupplierId`) REFERENCES `Suppliers` (`Id`) ON DELETE RESTRICT
-            ) CHARACTER SET=utf8mb4 COLLATE=utf8mb4_unicode_ci;""",
+            ) CHARACTER SET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+            
+            """,
             """
             CREATE TABLE IF NOT EXISTS `Organizations` (
               `Id` int NOT NULL AUTO_INCREMENT,
@@ -244,14 +254,26 @@ public static class V05SchemaInitializer
             "SELECT COUNT(*) AS `Value` FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='Requirements' AND column_name='RequestDate'")
             .SingleAsync(cancellationToken);
         if (alternateRequestDateExists > 0)
-            await db.Database.ExecuteSqlRawAsync("UPDATE `Requirements` SET `RequestedDate`=`RequestDate` WHERE `RequestDate` IS NOT NULL", cancellationToken);
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                "UPDATE `Requirements` SET `RequestedDate`=`RequestDate` WHERE `RequestDate` IS NOT NULL",
+                cancellationToken);
+        }
         else
-            await db.Database.ExecuteSqlRawAsync("UPDATE `Requirements` SET `RequestedDate`=`CreatedAt` WHERE `RequestedDate` > `CreatedAt`", cancellationToken);
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                "UPDATE `Requirements` SET `RequestedDate`=`CreatedAt` WHERE `RequestedDate` > `CreatedAt`",
+                cancellationToken);
+        }
 
         var alternateProductCodeExists = await db.Database.SqlQueryRaw<int>(
             "SELECT COUNT(*) AS `Value` FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='Offers' AND column_name='ProductCode'")
             .SingleAsync(cancellationToken);
         if (alternateProductCodeExists > 0)
-            await db.Database.ExecuteSqlRawAsync("UPDATE `Offers` o JOIN `Products` p ON p.`Code`=o.`ProductCode` SET o.`ProductId`=p.`Id`, o.`ProductDescription`=p.`TechnicalDescription`, o.`Unit`=p.`Unit` WHERE o.`ProductId`=0", cancellationToken);
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                "UPDATE `Offers` o JOIN `Products` p ON p.`Code`=o.`ProductCode` SET o.`ProductId`=p.`Id`, o.`ProductDescription`=p.`TechnicalDescription`, o.`Unit`=p.`Unit` WHERE o.`ProductId`=0",
+                cancellationToken);
+        }
     }
 }

@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.EntityFrameworkCore;
 using O2Ban.ValidationWorkspace.Data;
 using O2Ban.ValidationWorkspace.Models;
+using O2Ban.ValidationWorkspace.Api;
 
 var builder = WebApplication.CreateBuilder(args);
 var databaseProvider = builder.Configuration["DatabaseProvider"] ?? "MariaDb";
@@ -62,6 +63,7 @@ using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDb>();
     await db.Database.EnsureCreatedAsync();
+    await V05SchemaInitializer.EnsureAsync(db);
     // Additive, idempotent lookup-table upgrade for databases created by v0.2/v0.3.
     await db.Database.ExecuteSqlRawAsync(@"CREATE TABLE IF NOT EXISTS `LookupOptions` (
         `Id` int NOT NULL AUTO_INCREMENT,
@@ -73,8 +75,11 @@ using (var scope = app.Services.CreateScope())
         UNIQUE KEY `IX_LookupOptions_Group_Value` (`Group`, `Value`)
     ) CHARACTER SET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
     await LookupSeeder.SeedAsync(db);
-    if (builder.Configuration.GetValue("DemoData:Enabled", true))
+    if (builder.Configuration.GetValue("DemoData:Enabled", false))
         await DemoSeeder.SeedAsync(db);
+    // Run again after demo seeding so newly created pilot users receive their default organization membership,
+    // and so newly seeded legacy Evidence rows are imported once into the v0.5 claim model.
+    await V05SchemaInitializer.EnsureAsync(db);
 }
 if (!app.Environment.IsDevelopment()) { app.UseHsts(); }
 // TLS is terminated by the Linux host's reverse proxy; the container serves private HTTP internally.
@@ -86,8 +91,10 @@ app.MapGet("/health/ready", async (AppDb db) =>
     var canConnect = await db.Database.CanConnectAsync();
     if (!canConnect) return (IResult)Results.StatusCode(503);
     var lookupCount = await db.LookupOptions.CountAsync(x => x.IsActive);
+    var schemaReady = await db.Database.SqlQueryRaw<long>("SELECT COUNT(*) AS `Value` FROM `SchemaVersions` WHERE `Version`='0.5.2'").SingleAsync() == 1L;
+    if (!schemaReady) return (IResult)Results.Problem("ارتقای ساختار دیتابیس نسخه ۰.۵.۲ کامل نشده است.", statusCode: 503);
     if (lookupCount < 49) return (IResult)Results.Problem("اطلاعات پایه کامل نیست.", statusCode: 503);
-    return (IResult)Results.Ok(new { status = "ready", database = "MariaDB", activeLookupOptions = lookupCount });
+    return (IResult)Results.Ok(new { status = "ready", database = "MariaDB", schemaVersion = "0.5.2", activeLookupOptions = lookupCount });
 });
 
 app.MapPost("/api/auth/login", async (LoginRequest req, HttpContext ctx, AppDb db) => {
@@ -132,12 +139,14 @@ api.MapPost("/suppliers", async (Supplier x, AppDb db) =>
     x.NationalId = string.IsNullOrWhiteSpace(x.NationalId) ? null : x.NationalId.Trim();
     x.City = x.City?.Trim() ?? "";
     x.ContactName = x.ContactName?.Trim() ?? "";
+    x.Phone = x.Phone?.Trim() ?? "";
     x.Capabilities = x.Capabilities?.Trim() ?? "";
     x.Products = x.Products?.Trim() ?? "";
     x.PaymentTerms = x.PaymentTerms?.Trim() ?? "";
     x.Notes = x.Notes?.Trim() ?? "";
     if (string.IsNullOrWhiteSpace(x.Name)) return Results.BadRequest(new { message = "نام شرکت تأمین‌کننده الزامی است." });
     if (x.Name.Length > 180) return Results.BadRequest(new { message = "نام شرکت حداکثر ۱۸۰ نویسه می‌تواند باشد." });
+    if (x.Phone.Length > 40) return Results.BadRequest(new { message = "شماره تماس حداکثر ۴۰ نویسه می‌تواند باشد." });
     if (string.IsNullOrWhiteSpace(x.Capabilities)) return Results.BadRequest(new { message = "ثبت حداقل یک توانمندی الزامی است." });
     if (x.Capabilities.Length > 2000) return Results.BadRequest(new { message = "شرح توانمندی‌ها بیش از حد مجاز است." });
     if (x.NationalId is not null && (x.NationalId.Length != 11 || !x.NationalId.All(char.IsDigit)))
@@ -166,9 +175,11 @@ api.MapPost("/products", async (Product x, AppDb db) => {
 });
 api.MapGet("/requirements", async (AppDb db) => Results.Ok(await db.Requirements.OrderByDescending(x => x.CreatedAt).ToListAsync()));
 api.MapPost("/requirements", async (PurchaseRequirement x, ClaimsPrincipal p, AppDb db) => {
-    x.Id = 0; x.Title = x.Title?.Trim() ?? ""; x.Category = x.Category?.Trim() ?? ""; x.Description = x.Description?.Trim() ?? "";
+    x.Id = 0; x.Title = x.Title?.Trim() ?? ""; x.Brand = x.Brand?.Trim() ?? ""; x.Category = x.Category?.Trim() ?? ""; x.Description = x.Description?.Trim() ?? "";
+    if (x.RequestedDate == default) x.RequestedDate = DateTime.UtcNow;
     if (string.IsNullOrWhiteSpace(x.Title) || string.IsNullOrWhiteSpace(x.Category) || string.IsNullOrWhiteSpace(x.Description)) return (IResult)Results.BadRequest(new { message = "عنوان، گروه کالا و شرح فنی درخواست الزامی است." });
     if (x.Quantity <= 0 || x.RequiredWithinDays <= 0) return (IResult)Results.BadRequest(new { message = "مقدار و مهلت تأمین باید بیشتر از صفر باشند." });
+    if (x.RequiredDeliveryDate.HasValue && x.RequiredDeliveryDate.Value.Date < x.RequestedDate.Date) return (IResult)Results.BadRequest(new { message = "تاریخ تحویل نمی‌تواند قبل از تاریخ درخواست باشد." });
     if (string.IsNullOrWhiteSpace(x.Unit) || string.IsNullOrWhiteSpace(x.DeliveryLocation)) return (IResult)Results.BadRequest(new { message = "واحد و محل تحویل الزامی است." });
     if (!await db.LookupOptions.AnyAsync(o => o.Group == "product-category" && o.Value == x.Category && o.IsActive))
         return (IResult)Results.BadRequest(new { message = "گروه کالایی انتخاب‌شده معتبر نیست." });
@@ -204,15 +215,59 @@ api.MapPost("/rfqs", async (Rfq x, ClaimsPrincipal p, AppDb db) => {
     if (await db.Rfqs.AnyAsync(r => r.Code == x.Code)) return (IResult)Results.Conflict(new { message = "کد RFQ تکراری است." });
     db.Rfqs.Add(x); await db.SaveChangesAsync(); return (IResult)Results.Created($"/api/rfqs/{x.Id}", x);
 });
-api.MapGet("/offers", async (AppDb db) => Results.Ok(await db.Offers.OrderByDescending(x => x.CreatedAt).ToListAsync()));
+api.MapGet("/offers", async (AppDb db) =>
+{
+    var offers = await db.Offers.OrderByDescending(x => x.CreatedAt).ToListAsync();
+    var productIds = offers.Select(x => x.ProductId).Where(x => x > 0).Distinct().ToArray();
+    var histories = productIds.Length == 0 ? new List<PurchaseHistory>() : await db.PurchaseHistory
+        .Where(x => productIds.Contains(x.ProductId) && x.Currency == "IRR").OrderByDescending(x => x.PurchasedAt).ThenByDescending(x => x.Id).ToListAsync();
+    var suppliers = await db.Suppliers.ToDictionaryAsync(x => x.Id, x => x.Name);
+    var latest = histories.GroupBy(x => (x.ProductId, x.Unit, x.Currency)).ToDictionary(g => g.Key, g => g.First());
+    return Results.Ok(offers.Select(o => {
+        latest.TryGetValue((o.ProductId, o.Unit, "IRR"), out var h);
+        var priceChangePercent = h is null || h.UnitPrice <= 0 ? (decimal?)null : Math.Round((o.UnitPrice - h.UnitPrice) / h.UnitPrice * 100m, 2);
+        return new { o.Id, o.RfqCode, o.SupplierName, o.ProductId, o.ProductDescription, o.Unit, o.UnitPrice, o.Quantity, o.DeliveryDays, o.PaymentTerms, o.TechnicalFit, o.ValidUntil, o.Notes, o.CreatedAt,
+            latestPurchasePrice = h?.UnitPrice, latestPurchaseDate = h?.PurchasedAt,
+            latestPurchaseSupplier = h is not null && suppliers.TryGetValue(h.SupplierId, out var sn) ? sn : null, latestPurchaseUnit = h?.Unit, latestPurchaseCurrency = h?.Currency, priceChangePercent };
+    }));
+});
+api.MapGet("/products/{productId:int}/last-purchase", async (int productId, AppDb db) => {
+    if (!await db.Products.AnyAsync(x => x.Id == productId)) return (IResult)Results.NotFound(new { message = "کالا پیدا نشد." });
+    var product = await db.Products.FirstAsync(x => x.Id == productId);
+    var h = await db.PurchaseHistory.Where(x => x.ProductId == productId && x.Unit == product.Unit && x.Currency == "IRR").OrderByDescending(x => x.PurchasedAt).ThenByDescending(x => x.Id).FirstOrDefaultAsync();
+    if (h is null) return (IResult)Results.Ok(new { hasHistory = false });
+    var supplier = await db.Suppliers.Where(x => x.Id == h.SupplierId).Select(x => x.Name).FirstOrDefaultAsync();
+    return (IResult)Results.Ok(new { hasHistory = true, price = h.UnitPrice, date = h.PurchasedAt, supplierName = supplier, unit = h.Unit, currency = h.Currency, quantity = h.Quantity });
+});
+api.MapGet("/purchase-history", async (AppDb db) => Results.Ok(await db.PurchaseHistory.OrderByDescending(x => x.PurchasedAt).ToListAsync()));
+api.MapPost("/purchase-history", async (PurchaseHistory x, ClaimsPrincipal p, AppDb db) => {
+    x.Id = 0;
+    x.ConfirmationReference = x.ConfirmationReference?.Trim() ?? "";
+    if (x.ProductId <= 0 || x.SupplierId <= 0 || x.UnitPrice <= 0 || x.Quantity <= 0 || x.PurchasedAt == default || x.PurchasedAt.Date > DateTime.UtcNow.Date)
+        return (IResult)Results.BadRequest(new { message = "کالا، تأمین‌کننده، قیمت، مقدار و تاریخ خرید معتبر الزامی است." });
+    var product = await db.Products.FirstOrDefaultAsync(z => z.Id == x.ProductId);
+    if (product is null) return (IResult)Results.BadRequest(new { message = "کالای انتخاب‌شده معتبر نیست." });
+    if (!await db.Suppliers.AnyAsync(z => z.Id == x.SupplierId)) return (IResult)Results.BadRequest(new { message = "تأمین‌کننده انتخاب‌شده معتبر نیست." });
+    if (x.ConfirmationReference.Length > 180) return (IResult)Results.BadRequest(new { message = "شماره سند حداکثر ۱۸۰ نویسه می‌تواند باشد." });
+    x.Unit = product.Unit;
+    x.Currency = "IRR";
+    x.ConfirmedBy = p.Identity?.Name ?? "کاربر";
+    x.ConfirmedAt = DateTime.UtcNow;
+    db.PurchaseHistory.Add(x); await db.SaveChangesAsync();
+    return (IResult)Results.Created($"/api/purchase-history/{x.Id}", new { x.Id, message = "سابقه خرید قطعی ثبت شد." });
+});
 api.MapPost("/offers", async (Offer x, AppDb db) => {
     x.Id = 0; x.RfqCode = x.RfqCode?.Trim() ?? ""; x.SupplierName = x.SupplierName?.Trim() ?? "";
-    if (string.IsNullOrWhiteSpace(x.RfqCode) || string.IsNullOrWhiteSpace(x.SupplierName)) return (IResult)Results.BadRequest(new { message = "کد RFQ و نام تأمین‌کننده الزامی است." });
+    x.ProductDescription = x.ProductDescription?.Trim() ?? ""; x.Unit = x.Unit?.Trim() ?? "";
+    if (string.IsNullOrWhiteSpace(x.RfqCode) || string.IsNullOrWhiteSpace(x.SupplierName) || x.ProductId <= 0 || string.IsNullOrWhiteSpace(x.ProductDescription) || string.IsNullOrWhiteSpace(x.Unit)) return (IResult)Results.BadRequest(new { message = "کد RFQ، تأمین‌کننده، کالا، شرح کالا و واحد الزامی است." });
     if (!await db.Rfqs.AnyAsync(r => r.Code == x.RfqCode)) return (IResult)Results.BadRequest(new { message = "کد RFQ در سامانه پیدا نشد." });
     if (!await db.Suppliers.AnyAsync(s => s.Name == x.SupplierName)) return (IResult)Results.BadRequest(new { message = "تأمین‌کننده در فهرست سامانه پیدا نشد؛ ابتدا رکورد آن را بررسی کنید." });
+    var selectedProduct = await db.Products.FirstOrDefaultAsync(p => p.Id == x.ProductId);
+    if (selectedProduct is null) return (IResult)Results.BadRequest(new { message = "کالای انتخاب‌شده معتبر نیست." });
+    if (!string.Equals(x.Unit, selectedProduct.Unit, StringComparison.Ordinal)) return (IResult)Results.BadRequest(new { message = "واحد پیشنهاد باید با واحد پایه کالای کاتالوگ یکسان باشد تا مقایسه قیمت معتبر بماند." });
     if (x.UnitPrice <= 0 || x.Quantity <= 0 || x.DeliveryDays <= 0) return (IResult)Results.BadRequest(new { message = "قیمت، مقدار و زمان تحویل باید بیشتر از صفر باشند." });
     if (x.ValidUntil <= DateTime.UtcNow) return (IResult)Results.BadRequest(new { message = "تاریخ اعتبار پیشنهاد باید در آینده باشد." });
-    x.CreatedAt = DateTime.UtcNow; db.Offers.Add(x); await db.SaveChangesAsync(); return (IResult)Results.Created($"/api/offers/{x.Id}", x);
+    x.CreatedAt = DateTime.UtcNow; db.Offers.Add(x); await db.SaveChangesAsync(); return Results.Created($"/api/offers/{x.Id}", x);
 });
 api.MapGet("/evidence", async (AppDb db) => Results.Ok(await db.Evidence.OrderByDescending(x => x.CreatedAt).ToListAsync()));
 api.MapPost("/evidence", async (Evidence x, AppDb db) => {
@@ -240,6 +295,8 @@ api.MapGet("/reports", async (AppDb db) => Results.Ok(new {
     evidenceByStatus = await db.Suppliers.GroupBy(x => x.EvidenceStatus).Select(g => new { status = g.Key, count = g.Count() }).ToListAsync(),
     feedbackByType = await db.Feedback.GroupBy(x => x.Type).Select(g => new { type = g.Key, count = g.Count() }).ToListAsync()
 }));
+
+app.MapEvidenceEndpoints();
 
 app.MapFallbackToFile("index.html");
 app.Run();
