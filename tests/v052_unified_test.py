@@ -12,6 +12,8 @@ assert "public decimal Quantity" in entities and "public string Currency" in ent
 assert 'api.MapPost("/purchase-history"' in program
 assert 'api.MapGet("/products/{productId:int}/last-purchase"' in program
 assert 'x.Currency == "IRR"' in program
+assert "productIds.Contains(x.ProductId)" not in program
+assert "db.Offers.Any(o => o.ProductId == x.ProductId)" in program
 assert 'x.Unit, x.Currency' in program
 assert 'schemaVersion = "0.5.2"' in program
 assert "PurchaseHistories" in initializer and "PurchaseHistory" in initializer

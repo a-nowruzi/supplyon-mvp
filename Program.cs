@@ -218,9 +218,16 @@ api.MapPost("/rfqs", async (Rfq x, ClaimsPrincipal p, AppDb db) => {
 api.MapGet("/offers", async (AppDb db) =>
 {
     var offers = await db.Offers.OrderByDescending(x => x.CreatedAt).ToListAsync();
-    var productIds = offers.Select(x => x.ProductId).Where(x => x > 0).Distinct().ToArray();
-    var histories = productIds.Length == 0 ? new List<PurchaseHistory>() : await db.PurchaseHistory
-        .Where(x => productIds.Contains(x.ProductId) && x.Currency == "IRR").OrderByDescending(x => x.PurchasedAt).ThenByDescending(x => x.Id).ToListAsync();
+    // Keep the product filter inside SQL as a correlated EXISTS query. Passing a local
+    // int[] to Contains() here can make EF Core evaluate a ReadOnlySpan<int> parameter
+    // expression at runtime (the failure reported on /api/offers).
+    var histories = offers.Any(o => o.ProductId > 0)
+        ? await db.PurchaseHistory
+            .Where(x => x.Currency == "IRR" && x.ProductId > 0 && db.Offers.Any(o => o.ProductId == x.ProductId))
+            .OrderByDescending(x => x.PurchasedAt)
+            .ThenByDescending(x => x.Id)
+            .ToListAsync()
+        : new List<PurchaseHistory>();
     var suppliers = await db.Suppliers.ToDictionaryAsync(x => x.Id, x => x.Name);
     var latest = histories.GroupBy(x => (x.ProductId, x.Unit, x.Currency)).ToDictionary(g => g.Key, g => g.First());
     return Results.Ok(offers.Select(o => {
